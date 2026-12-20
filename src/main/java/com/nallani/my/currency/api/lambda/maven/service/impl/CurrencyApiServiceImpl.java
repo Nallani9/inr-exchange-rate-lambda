@@ -1,62 +1,83 @@
 package com.nallani.my.currency.api.lambda.maven.service.impl;
 
-import com.amazonaws.auth.AWSCredentials;
-import com.amazonaws.auth.BasicAWSCredentials;
-import com.amazonaws.services.sns.AmazonSNS;
-import com.amazonaws.services.sns.AmazonSNSClient;
-import com.amazonaws.services.sns.model.PublishRequest;
-import com.amazonaws.services.sns.model.PublishResult;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.nallani.my.currency.api.lambda.maven.service.CurrencyApiService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.nallani.my.currency.api.lambda.maven.service.NotificationPublisher;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.env.Environment;
-import org.springframework.http.ResponseEntity;
-import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
+import org.springframework.web.server.ResponseStatusException;
 
-import java.io.IOException;
+import java.math.BigDecimal;
 
-@Component
+@Service
 public class CurrencyApiServiceImpl implements CurrencyApiService {
-    private static Logger LOG = LoggerFactory.getLogger(CurrencyApiServiceImpl.class);
-    @Autowired
-    private Environment env;
+    private static final String LIVE = "https://api.currencylayer.com/live?access_key={key}";
 
-    @Override
-    public String getInr() throws Exception {
-        ResponseEntity<String> response= null;
-        JsonNode rootNode = null;
-        String status = "inr";
+    private final RestClient client;
+    private final ObjectReader reader;
+    private final String apiKey;
+    private final NotificationPublisher notifications;
 
-        RestTemplate r = new RestTemplate();
-        response = r.getForEntity("http://api.currencylayer.com/live?access_key=480f4b22850aaa3e955e5d30d8a06c14&currencies=INR", String.class);
-        String result =  response.getBody();
-
-        ObjectMapper objectMapper = new ObjectMapper();
-        rootNode = objectMapper.readTree(result);
-        status = rootNode.findPath("USDINR").asText();
-        getSNS(status);
-        return status;
+    public CurrencyApiServiceImpl(RestClient.Builder builder, ObjectMapper mapper,
+                                  @Value("${currency.api-key}") String apiKey, NotificationPublisher notifications) {
+        this.client = builder.build();
+        this.reader = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        this.apiKey = apiKey;
+        this.notifications = notifications;
     }
 
     @Override
-    public String getAll() throws Exception {
-
-        RestTemplate response = new RestTemplate();
-        ResponseEntity<String> responseEntity = response.getForEntity("http://api.currencylayer.com/live?access_key=480f4b22850aaa3e955e5d30d8a06c14", String.class);
-        return responseEntity.getBody();
+    public String getInr() {
+        String response = fetch(LIVE + "&currencies=INR");
+        String value = parseRate(response);
+        notifications.publish(value);
+        return value;
     }
 
-    public AmazonSNS getSNS(String msg) throws IOException {
-        LOG.info("Message: " + msg);
-        AmazonSNSClient sns = new AmazonSNSClient();
-        final PublishRequest publishRequest = new PublishRequest("arn:aws:sns:us-east-1:140458552010:lambda-trigger", msg);
-        final PublishResult publishResponse = sns.publish(publishRequest);
-        LOG.info("MessageId: " + publishResponse.getMessageId());
-        return sns;
+    private String parseRate(String response) {
+        try {
+            JsonNode json = reader.readTree(response);
+            JsonNode rate = json.has("quotes") ? json.path("quotes").path("USDINR") : json.path("USDINR");
+            if (!json.path("success").asBoolean(true) || !(rate.isNumber() || rate.isTextual())) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "No valid USDINR quote");
+            }
+            BigDecimal quote = new BigDecimal(rate.asText());
+            if (quote.signum() <= 0) {
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "No valid USDINR quote");
+            }
+            return quote.toString();
+        } catch (JsonProcessingException | NumberFormatException e) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Invalid exchange rate response");
+        }
+    }
+
+    @Override
+    public String getAll() {
+        return fetch(LIVE);
+    }
+
+    private String fetch(String template) {
+        if (!StringUtils.hasText(apiKey)) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Currency provider not configured");
+        }
+        String response;
+        try {
+            response = client.get().uri(template, apiKey).retrieve().body(String.class);
+        } catch (RestClientException e) {
+            // Transport exceptions may contain the access key in the request URL.
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Currency provider unavailable");
+        }
+        if (!StringUtils.hasText(response)) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Empty exchange rate response");
+        }
+        return response;
     }
 }
